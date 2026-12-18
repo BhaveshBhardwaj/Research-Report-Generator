@@ -76,10 +76,41 @@ class PDF(FPDF):
         self.set_font(self.font_family, 'I', 8)
         self.cell(0, 10, f'Page {self.page_no() - 1}', 0, 0, 'C')
 
+def strip_inline_markdown(text):
+    """Removes inline markdown markers (**bold**, *italic*, `code`) for plain-text PDF rendering."""
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
+    text = re.sub(r'\*(.+?)\*', r'\1', text)
+    text = re.sub(r'`(.+?)`', r'\1', text)
+    return text
+
+def slugify_filename(topic, ext):
+    """Builds a safe download filename from a report topic."""
+    slug = re.sub(r'[^a-zA-Z0-9]+', '_', (topic or "research_report").strip().lower()).strip('_')
+    slug = slug[:60] or "research_report"
+    return f"{slug}.{ext.lstrip('.')}"
+
+def add_formatted_runs(paragraph, text):
+    """Adds runs with bold/italic formatting parsed from inline markdown to a python-docx paragraph."""
+    tokens = re.split(r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)', text)
+    for token in tokens:
+        if not token:
+            continue
+        if token.startswith('**') and token.endswith('**') and len(token) > 4:
+            run = paragraph.add_run(token[2:-2])
+            run.bold = True
+        elif token.startswith('*') and token.endswith('*') and len(token) > 2:
+            run = paragraph.add_run(token[1:-1])
+            run.italic = True
+        elif token.startswith('`') and token.endswith('`') and len(token) > 2:
+            run = paragraph.add_run(token[1:-1])
+            run.font.name = 'Courier New'
+        else:
+            paragraph.add_run(token)
+
 def create_download_pdf(report_content, topic="AI Research Report"):
     """
-    Generates a well-formatted, Unicode-aware PDF with a title page, headers,
-    footers, and proper page breaks.
+    Generates a well-formatted, Unicode-aware PDF with a title page, TOC page,
+    headers, footers, headings, lists, and proper page breaks.
     """
     cleaned_topic = deep_clean_text(topic)
     pdf = PDF(topic=cleaned_topic)
@@ -92,6 +123,7 @@ def create_download_pdf(report_content, topic="AI Research Report"):
         st.error("CRITICAL: DejaVu font files not found. Please ensure 'dejavu-sans' folder exists with the required .ttf files.")
         return None
 
+    # Title page
     pdf.add_page()
     pdf.set_font('DejaVu', 'B', 24)
     pdf.ln(60)
@@ -103,55 +135,102 @@ def create_download_pdf(report_content, topic="AI Research Report"):
     pdf.set_font('DejaVu', '', 10)
     pdf.multi_cell(0, 10, f"Generated on: {time.strftime('%Y-%m-%d')}", 0, 'C')
 
+    # Table of Contents page
+    headings = [deep_clean_text(strip_inline_markdown(h)) for h in re.findall(r'^##\s+(.+)$', report_content, re.MULTILINE)]
+    if headings:
+        pdf.add_page()
+        pdf.set_font('DejaVu', 'B', 18)
+        pdf.multi_cell(0, 10, "Table of Contents", 0, 'L')
+        pdf.ln(6)
+        pdf.set_font('DejaVu', '', 11)
+        for h in headings:
+            pdf.multi_cell(0, 7, f"• {h}", 0, 'L')
+            pdf.ln(1)
+
     pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=25)
     
-    report_body = re.sub(r'#.*?\n+', '', report_content, count=1).strip()
-    blocks = re.split(r'\n\s*\n', report_body)
+    report_body = re.sub(r'^#.*?\n+', '', report_content, count=1).strip()
+    lines = report_body.splitlines()
 
-    for block in blocks:
-        block = block.strip()
-        if not block: continue
-        cleaned_block = deep_clean_text(block)
-        is_heading = cleaned_block.startswith('## ')
-        
-        if is_heading and pdf.get_y() > (297 - 50):
-             pdf.add_page()
-
-        if is_heading:
-            pdf.ln(8)
-            pdf.set_font('DejaVu', 'B', 16)
-            pdf.multi_cell(0, 8, cleaned_block.replace('## ', ''), 0, 'L')
-            pdf.ln(4)
-        else:
-            pdf.set_font('DejaVu', '', 12)
-            pdf.multi_cell(0, 7, cleaned_block, 0, 'L')
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
             pdf.ln(3)
+            continue
+        cleaned = deep_clean_text(line)
+
+        if cleaned.startswith('#### '):
+            pdf.ln(3)
+            pdf.set_font('DejaVu', 'B', 12)
+            pdf.multi_cell(0, 7, strip_inline_markdown(cleaned[5:]), 0, 'L')
+            pdf.ln(1)
+        elif cleaned.startswith('### '):
+            pdf.ln(5)
+            pdf.set_font('DejaVu', 'B', 14)
+            pdf.multi_cell(0, 7, strip_inline_markdown(cleaned[4:]), 0, 'L')
+            pdf.ln(2)
+        elif cleaned.startswith('## '):
+            if pdf.get_y() > (297 - 50):
+                pdf.add_page()
+            pdf.ln(7)
+            pdf.set_font('DejaVu', 'B', 16)
+            pdf.multi_cell(0, 8, strip_inline_markdown(cleaned[3:]), 0, 'L')
+            pdf.ln(3)
+        elif re.match(r'^[-*]\s+', cleaned):
+            bullet_text = strip_inline_markdown(re.sub(r'^[-*]\s+', '', cleaned))
+            pdf.set_font('DejaVu', '', 11)
+            pdf.multi_cell(0, 6.5, f"  •  {bullet_text}", 0, 'L')
+        elif re.match(r'^\d+[.)]\s+', cleaned):
+            pdf.set_font('DejaVu', '', 11)
+            pdf.multi_cell(0, 6.5, f"  {strip_inline_markdown(cleaned)}", 0, 'L')
+        else:
+            pdf.set_font('DejaVu', '', 11)
+            pdf.multi_cell(0, 6.5, strip_inline_markdown(cleaned), 0, 'L')
 
     return bytes(pdf.output())
 
 def create_download_docx(report_content, topic="AI Research Report"):
     """
-    Generates a .docx file from the report string and returns its bytes.
+    Generates a styled .docx file from the markdown report string and returns its bytes.
+    Supports headings (H2-H4), bullet/numbered lists, and inline bold/italic formatting.
     """
     document = docx.Document()
     cleaned_topic = deep_clean_text(topic)
     
     document.add_heading(cleaned_topic, level=0)
-    
-    report_body = re.sub(r'#.*?\n+', '', report_content, count=1).strip()
-    blocks = re.split(r'\n\s*\n', report_body)
+    subtitle = document.add_paragraph(f"An AI-Generated Research Analysis — Generated on {time.strftime('%Y-%m-%d')}")
+    subtitle.runs[0].italic = True
 
-    for block in blocks:
-        block = block.strip()
-        if not block: continue
-        
-        cleaned_block = deep_clean_text(block)
-        
-        if cleaned_block.startswith('## '):
-            document.add_heading(cleaned_block.replace('## ', ''), level=2)
+    headings = [deep_clean_text(strip_inline_markdown(h)) for h in re.findall(r'^##\s+(.+)$', report_content, re.MULTILINE)]
+    if headings:
+        document.add_heading("Table of Contents", level=1)
+        for h in headings:
+            document.add_paragraph(h, style='List Bullet')
+        document.add_page_break()
+
+    report_body = re.sub(r'^#.*?\n+', '', report_content, count=1).strip()
+    for raw_line in report_body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        cleaned = deep_clean_text(line)
+
+        if cleaned.startswith('#### '):
+            document.add_heading(strip_inline_markdown(cleaned[5:]), level=4)
+        elif cleaned.startswith('### '):
+            document.add_heading(strip_inline_markdown(cleaned[4:]), level=3)
+        elif cleaned.startswith('## '):
+            document.add_heading(strip_inline_markdown(cleaned[3:]), level=2)
+        elif re.match(r'^[-*]\s+', cleaned):
+            p = document.add_paragraph(style='List Bullet')
+            add_formatted_runs(p, re.sub(r'^[-*]\s+', '', cleaned))
+        elif re.match(r'^\d+[.)]\s+', cleaned):
+            p = document.add_paragraph(style='List Number')
+            add_formatted_runs(p, re.sub(r'^\d+[.)]\s+', '', cleaned))
         else:
-            document.add_paragraph(cleaned_block)
+            p = document.add_paragraph()
+            add_formatted_runs(p, cleaned)
             
     buffer = io.BytesIO()
     document.save(buffer)
@@ -575,7 +654,7 @@ def main():
                 st.download_button(
                     label="⬇️ Download as PDF", 
                     data=pdf_bytes, 
-                    file_name="report.pdf", 
+                    file_name=slugify_filename(st.session_state.report_topic, "pdf"), 
                     mime="application/pdf",
                     use_container_width=True
                 )
@@ -586,7 +665,7 @@ def main():
                 st.download_button(
                     label="⬇️ Download as DOCX",
                     data=docx_bytes,
-                    file_name="report.docx",
+                    file_name=slugify_filename(st.session_state.report_topic, "docx"),
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     use_container_width=True
                 )
@@ -595,7 +674,7 @@ def main():
             st.download_button(
                 label="⬇️ Download as Markdown",
                 data=st.session_state.final_report.encode('utf-8'),
-                file_name="report.md",
+                file_name=slugify_filename(st.session_state.report_topic, "md"),
                 mime="text/markdown",
                 use_container_width=True
             )
