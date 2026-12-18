@@ -278,6 +278,45 @@ def parse_toc_sections(toc_text):
         ]
     return sections
 
+def format_section_sources(context_docs):
+    """Extracts deduplicated source citations and snippets from retrieved Documents."""
+    sources = []
+    seen = set()
+    for doc in context_docs or []:
+        meta = getattr(doc, "metadata", {}) or {}
+        src = meta.get("source", "Unknown")
+        page = meta.get("page", 1)
+        key = (src, page)
+        snippet = (getattr(doc, "page_content", "") or "").strip().replace("\n", " ")
+        if key not in seen:
+            seen.add(key)
+            sources.append({"source": src, "page": page, "snippet": snippet[:280]})
+    return sources
+
+def assemble_report_markdown(topic, report_sections, is_rag_mode=False):
+    """Assembles the full Markdown report from sections and optional RAG references."""
+    header = f"# {topic}" if is_rag_mode else f"# Your In-Depth Research Report: {topic}"
+    body_parts = []
+    all_refs = {}
+    for sec in report_sections:
+        sec_text = f"## {sec['title']}\n\n{sec['content']}"
+        sec_sources = sec.get("sources") or []
+        if sec_sources:
+            cite_labels = [f"{s['source']} (p. {s['page']})" for s in sec_sources]
+            sec_text += "\n\n*Sources: " + ", ".join(cite_labels) + "*"
+            for s in sec_sources:
+                all_refs.setdefault(s["source"], set()).add(s["page"])
+        body_parts.append(sec_text)
+
+    if all_refs:
+        ref_lines = ["## References", ""]
+        for idx, (src, pages) in enumerate(sorted(all_refs.items()), start=1):
+            sorted_pages = ", ".join(str(p) for p in sorted(pages))
+            ref_lines.append(f"{idx}. **{src}** — Pages: {sorted_pages}")
+        body_parts.append("\n".join(ref_lines))
+
+    return f"{header}\n\n" + "\n\n".join(body_parts)
+
 def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
     llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
@@ -407,9 +446,10 @@ def main():
                     clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
                     st.write(f"-> Generating: {clean_title}")
                     response = section_chain.invoke({"input": clean_title})
-                    report_sections.append({"title": title, "content": response['answer']})
+                    sec_sources = format_section_sources(response.get("context", []))
+                    report_sections.append({"title": title, "content": response['answer'], "sources": sec_sources})
                     progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                final_report = f"# {current_topic}\n\n" + "\n\n".join(f"## {s['title']}\n\n{s['content']}" for s in report_sections)
+                final_report = assemble_report_markdown(current_topic, report_sections, is_rag_mode=True)
             else:
                 llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
                 section_prompt = PromptTemplate.from_template(
@@ -420,9 +460,9 @@ def main():
                     clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
                     st.write(f"-> Generating: {clean_title}")
                     response = section_chain.invoke({"section": clean_title})
-                    report_sections.append({"title": title, "content": response.content})
+                    report_sections.append({"title": title, "content": response.content, "sources": []})
                     progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                final_report = f"# Your In-Depth Research Report: {current_topic}\n\n" + "\n\n".join(f"## {s['title']}\n\n{s['content']}" for s in report_sections)
+                final_report = assemble_report_markdown(current_topic, report_sections, is_rag_mode=False)
 
             if final_report:
                 st.session_state.report_sections = report_sections
@@ -434,6 +474,14 @@ def main():
     if st.session_state.report_generated:
         st.subheader("🎉 Your Detailed Research Report is Ready!")
         st.markdown(st.session_state.final_report)
+
+        if any(sec.get("sources") for sec in st.session_state.get("report_sections", [])):
+            with st.expander("📚 Source Citations & Retrieved Evidence", expanded=False):
+                for sec in st.session_state.report_sections:
+                    if sec.get("sources"):
+                        st.markdown(f"**{sec['title']}**")
+                        for s in sec["sources"]:
+                            st.caption(f"📄 `{s['source']}` (Page {s['page']}): {s['snippet']}...")
         
         col1, col2, col3 = st.columns(3)
         
