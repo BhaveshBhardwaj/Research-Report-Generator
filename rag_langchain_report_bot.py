@@ -1,7 +1,6 @@
 import streamlit as st
 import os
 import time
-from PyPDF2 import PdfReader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -14,11 +13,21 @@ import fitz  # PyMuPDF
 from PIL import Image
 import pytesseract
 import io
-from fpdf import FPDF
-import unicodedata
 import docx
-import html as html_lib
 from dotenv import load_dotenv
+
+from core.utils import (
+    assemble_report_markdown,
+    compute_report_stats,
+    format_section_sources,
+    parse_toc_sections,
+    slugify_filename,
+)
+from core.exporters import (
+    create_download_docx,
+    create_download_html,
+    create_download_pdf,
+)
 
 try:
     from langchain_core.documents import Document
@@ -41,290 +50,6 @@ REPORT_TONES = {
     "Technical Deep-Dive": "Write in a detailed technical style covering architecture, mechanisms, trade-offs, and implementation details.",
     "Market Analysis": "Write in an analytical market-research style focusing on trends, competitive landscape, and data-backed insights.",
 }
-
-def deep_clean_text(text):
-    """
-    Performs a deep cleaning of the text to remove all non-printable and problematic
-    Unicode characters that can cause crashes in PDF generation libraries.
-    """
-    if not isinstance(text, str):
-        return ""
-    text = unicodedata.normalize('NFKD', text)
-    cleaned_chars = []
-    for char in text:
-        category = unicodedata.category(char)
-        if category.startswith(('L', 'N', 'P', 'S', 'Z')):
-            cleaned_chars.append(char)
-    return "".join(cleaned_chars)
-
-class PDF(FPDF):
-    def __init__(self, font_family='DejaVu', topic=""):
-        super().__init__()
-        self.font_family = font_family
-        self.topic = topic
-
-    def header(self):
-        if self.page_no() == 1:
-            return
-        self.set_font(self.font_family, '', 9)
-        self.cell(0, 10, self.topic, 0, 0, 'L')
-        self.ln(10)
-
-    def footer(self):
-        if self.page_no() == 1:
-            return
-        self.set_y(-15)
-        self.set_font(self.font_family, 'I', 8)
-        self.cell(0, 10, f'Page {self.page_no() - 1}', 0, 0, 'C')
-
-def strip_inline_markdown(text):
-    """Removes inline markdown markers (**bold**, *italic*, `code`) for plain-text PDF rendering."""
-    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
-    text = re.sub(r'\*(.+?)\*', r'\1', text)
-    text = re.sub(r'`(.+?)`', r'\1', text)
-    return text
-
-def slugify_filename(topic, ext):
-    """Builds a safe download filename from a report topic."""
-    slug = re.sub(r'[^a-zA-Z0-9]+', '_', (topic or "research_report").strip().lower()).strip('_')
-    slug = slug[:60] or "research_report"
-    return f"{slug}.{ext.lstrip('.')}"
-
-def add_formatted_runs(paragraph, text):
-    """Adds runs with bold/italic formatting parsed from inline markdown to a python-docx paragraph."""
-    tokens = re.split(r'(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)', text)
-    for token in tokens:
-        if not token:
-            continue
-        if token.startswith('**') and token.endswith('**') and len(token) > 4:
-            run = paragraph.add_run(token[2:-2])
-            run.bold = True
-        elif token.startswith('*') and token.endswith('*') and len(token) > 2:
-            run = paragraph.add_run(token[1:-1])
-            run.italic = True
-        elif token.startswith('`') and token.endswith('`') and len(token) > 2:
-            run = paragraph.add_run(token[1:-1])
-            run.font.name = 'Courier New'
-        else:
-            paragraph.add_run(token)
-
-def create_download_pdf(report_content, topic="AI Research Report"):
-    """
-    Generates a well-formatted, Unicode-aware PDF with a title page, TOC page,
-    headers, footers, headings, lists, and proper page breaks.
-    """
-    cleaned_topic = deep_clean_text(topic)
-    pdf = PDF(topic=cleaned_topic)
-    
-    try:
-        pdf.add_font('DejaVu', '', 'dejavu-sans/DejaVuSans.ttf', uni=True)
-        pdf.add_font('DejaVu', 'B', 'dejavu-sans/DejaVuSans-Bold.ttf', uni=True)
-        pdf.add_font('DejaVu', 'I', 'dejavu-sans/DejaVuSans-Oblique.ttf', uni=True)
-    except RuntimeError:
-        st.error("CRITICAL: DejaVu font files not found. Please ensure 'dejavu-sans' folder exists with the required .ttf files.")
-        return None
-
-    # Title page
-    pdf.add_page()
-    pdf.set_font('DejaVu', 'B', 24)
-    pdf.ln(60)
-    pdf.multi_cell(0, 15, cleaned_topic, 0, 'C')
-    pdf.ln(10)
-    pdf.set_font('DejaVu', '', 14)
-    pdf.multi_cell(0, 10, "An AI-Generated Research Analysis", 0, 'C')
-    pdf.set_y(-30)
-    pdf.set_font('DejaVu', '', 10)
-    pdf.multi_cell(0, 10, f"Generated on: {time.strftime('%Y-%m-%d')}", 0, 'C')
-
-    # Table of Contents page
-    headings = [deep_clean_text(strip_inline_markdown(h)) for h in re.findall(r'^##\s+(.+)$', report_content, re.MULTILINE)]
-    if headings:
-        pdf.add_page()
-        pdf.set_font('DejaVu', 'B', 18)
-        pdf.multi_cell(0, 10, "Table of Contents", 0, 'L')
-        pdf.ln(6)
-        pdf.set_font('DejaVu', '', 11)
-        for h in headings:
-            pdf.multi_cell(0, 7, f"• {h}", 0, 'L')
-            pdf.ln(1)
-
-    pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=25)
-    
-    report_body = re.sub(r'^#.*?\n+', '', report_content, count=1).strip()
-    lines = report_body.splitlines()
-
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
-            pdf.ln(3)
-            continue
-        cleaned = deep_clean_text(line)
-
-        if cleaned.startswith('#### '):
-            pdf.ln(3)
-            pdf.set_font('DejaVu', 'B', 12)
-            pdf.multi_cell(0, 7, strip_inline_markdown(cleaned[5:]), 0, 'L')
-            pdf.ln(1)
-        elif cleaned.startswith('### '):
-            pdf.ln(5)
-            pdf.set_font('DejaVu', 'B', 14)
-            pdf.multi_cell(0, 7, strip_inline_markdown(cleaned[4:]), 0, 'L')
-            pdf.ln(2)
-        elif cleaned.startswith('## '):
-            if pdf.get_y() > (297 - 50):
-                pdf.add_page()
-            pdf.ln(7)
-            pdf.set_font('DejaVu', 'B', 16)
-            pdf.multi_cell(0, 8, strip_inline_markdown(cleaned[3:]), 0, 'L')
-            pdf.ln(3)
-        elif re.match(r'^[-*]\s+', cleaned):
-            bullet_text = strip_inline_markdown(re.sub(r'^[-*]\s+', '', cleaned))
-            pdf.set_font('DejaVu', '', 11)
-            pdf.multi_cell(0, 6.5, f"  •  {bullet_text}", 0, 'L')
-        elif re.match(r'^\d+[.)]\s+', cleaned):
-            pdf.set_font('DejaVu', '', 11)
-            pdf.multi_cell(0, 6.5, f"  {strip_inline_markdown(cleaned)}", 0, 'L')
-        else:
-            pdf.set_font('DejaVu', '', 11)
-            pdf.multi_cell(0, 6.5, strip_inline_markdown(cleaned), 0, 'L')
-
-    return bytes(pdf.output())
-
-def _format_inline_html(text):
-    """Escapes HTML and converts inline markdown (**bold**, *italic*, `code`) to HTML tags."""
-    escaped = html_lib.escape(text)
-    escaped = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
-    escaped = re.sub(r'\*(.+?)\*', r'<em>\1</em>', escaped)
-    escaped = re.sub(r'`(.+?)`', r'<code>\1</code>', escaped)
-    return escaped
-
-def create_download_html(report_content, topic="AI Research Report"):
-    """Generates a standalone styled HTML document from the markdown report."""
-    safe_topic = html_lib.escape(topic or "AI Research Report")
-    body_lines = re.sub(r'^#.*?\n+', '', report_content or "", count=1).strip().splitlines()
-    html_parts = []
-    in_ul = False
-    in_ol = False
-
-    def close_lists():
-        nonlocal in_ul, in_ol
-        if in_ul:
-            html_parts.append("</ul>")
-            in_ul = False
-        if in_ol:
-            html_parts.append("</ol>")
-            in_ol = False
-
-    for raw_line in body_lines:
-        line = raw_line.strip()
-        if not line:
-            close_lists()
-            continue
-        if line.startswith('#### '):
-            close_lists()
-            html_parts.append(f"<h4>{_format_inline_html(line[5:])}</h4>")
-        elif line.startswith('### '):
-            close_lists()
-            html_parts.append(f"<h3>{_format_inline_html(line[4:])}</h3>")
-        elif line.startswith('## '):
-            close_lists()
-            html_parts.append(f"<h2>{_format_inline_html(line[3:])}</h2>")
-        elif re.match(r'^[-*]\s+', line):
-            if in_ol:
-                html_parts.append("</ol>")
-                in_ol = False
-            if not in_ul:
-                html_parts.append("<ul>")
-                in_ul = True
-            item = re.sub(r'^[-*]\s+', '', line)
-            html_parts.append(f"<li>{_format_inline_html(item)}</li>")
-        elif re.match(r'^\d+[.)]\s+', line):
-            if in_ul:
-                html_parts.append("</ul>")
-                in_ul = False
-            if not in_ol:
-                html_parts.append("<ol>")
-                in_ol = True
-            item = re.sub(r'^\d+[.)]\s+', '', line)
-            html_parts.append(f"<li>{_format_inline_html(item)}</li>")
-        else:
-            close_lists()
-            html_parts.append(f"<p>{_format_inline_html(line)}</p>")
-
-    close_lists()
-    body_html = "\n".join(html_parts)
-    doc_html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>{safe_topic}</title>
-  <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 24px; line-height: 1.7; color: #1f2937; background: #ffffff; }}
-    h1 {{ font-size: 2.1rem; border-bottom: 2px solid #e5e7eb; padding-bottom: 12px; color: #111827; }}
-    h2 {{ font-size: 1.5rem; margin-top: 2rem; color: #1e3a8a; }}
-    h3 {{ font-size: 1.2rem; margin-top: 1.4rem; color: #374151; }}
-    p {{ margin: 0.75rem 0; }}
-    ul, ol {{ padding-left: 1.5rem; margin: 0.75rem 0; }}
-    code {{ background: #f3f4f6; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }}
-    .meta {{ color: #6b7280; font-size: 0.9rem; margin-bottom: 2rem; }}
-  </style>
-</head>
-<body>
-  <h1>{safe_topic}</h1>
-  <div class="meta">AI-Generated Research Report &middot; {time.strftime('%Y-%m-%d')}</div>
-  {body_html}
-</body>
-</html>"""
-    return doc_html.encode("utf-8")
-
-def create_download_docx(report_content, topic="AI Research Report"):
-    """
-    Generates a styled .docx file from the markdown report string and returns its bytes.
-    Supports headings (H2-H4), bullet/numbered lists, and inline bold/italic formatting.
-    """
-    document = docx.Document()
-    cleaned_topic = deep_clean_text(topic)
-    
-    document.add_heading(cleaned_topic, level=0)
-    subtitle = document.add_paragraph(f"An AI-Generated Research Analysis — Generated on {time.strftime('%Y-%m-%d')}")
-    subtitle.runs[0].italic = True
-
-    headings = [deep_clean_text(strip_inline_markdown(h)) for h in re.findall(r'^##\s+(.+)$', report_content, re.MULTILINE)]
-    if headings:
-        document.add_heading("Table of Contents", level=1)
-        for h in headings:
-            document.add_paragraph(h, style='List Bullet')
-        document.add_page_break()
-
-    report_body = re.sub(r'^#.*?\n+', '', report_content, count=1).strip()
-    for raw_line in report_body.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        cleaned = deep_clean_text(line)
-
-        if cleaned.startswith('#### '):
-            document.add_heading(strip_inline_markdown(cleaned[5:]), level=4)
-        elif cleaned.startswith('### '):
-            document.add_heading(strip_inline_markdown(cleaned[4:]), level=3)
-        elif cleaned.startswith('## '):
-            document.add_heading(strip_inline_markdown(cleaned[3:]), level=2)
-        elif re.match(r'^[-*]\s+', cleaned):
-            p = document.add_paragraph(style='List Bullet')
-            add_formatted_runs(p, re.sub(r'^[-*]\s+', '', cleaned))
-        elif re.match(r'^\d+[.)]\s+', cleaned):
-            p = document.add_paragraph(style='List Number')
-            add_formatted_runs(p, re.sub(r'^\d+[.)]\s+', '', cleaned))
-        else:
-            p = document.add_paragraph()
-            add_formatted_runs(p, cleaned)
-            
-    buffer = io.BytesIO()
-    document.save(buffer)
-    buffer.seek(0)
-    return buffer.getvalue()
 
 def is_tesseract_available():
     """Returns True if the Tesseract OCR binary is accessible."""
@@ -410,92 +135,6 @@ def get_vector_store(doc_chunks):
     except Exception as e:
         st.error(f"Failed to create vector store: {e}")
         return None
-
-def parse_toc_sections(toc_text):
-    """
-    Extracts clean section titles from an LLM-generated Table of Contents.
-    Supports numbered lists, markdown headings, and bullet points.
-    """
-    if not toc_text or not isinstance(toc_text, str):
-        return []
-    sections = []
-    seen = set()
-    for raw_line in toc_text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        # Skip generic TOC header lines
-        if re.match(r'^(#*\s*)?(table of contents|outline|contents)\s*:?$', line, re.IGNORECASE):
-            continue
-        # Match numbered items (1., 1.1., I.), markdown headings (##, ###), or bullets (-, *)
-        is_structured = bool(
-            re.match(r'^(?:\d+(?:\.\d+)*[.)]|[IVXivx]+[.)]|#{1,4}\s+|[-*•]\s+)', line)
-        )
-        if not is_structured:
-            continue
-        cleaned = re.sub(r'^(?:#{1,4}\s+|[-*•]\s+)', '', line)
-        cleaned = re.sub(r'^\*{1,2}(.*?)\*{1,2}$', r'\1', cleaned).strip()
-        cleaned = re.sub(r'\*{1,2}', '', cleaned).strip()
-        if len(cleaned) > 2 and cleaned.lower() not in seen:
-            seen.add(cleaned.lower())
-            sections.append(cleaned)
-    if not sections:
-        sections = [
-            line.strip() for line in toc_text.splitlines()
-            if len(line.strip()) > 5
-        ]
-    return sections
-
-def format_section_sources(context_docs):
-    """Extracts deduplicated source citations and snippets from retrieved Documents."""
-    sources = []
-    seen = set()
-    for doc in context_docs or []:
-        meta = getattr(doc, "metadata", {}) or {}
-        src = meta.get("source", "Unknown")
-        page = meta.get("page", 1)
-        key = (src, page)
-        snippet = (getattr(doc, "page_content", "") or "").strip().replace("\n", " ")
-        if key not in seen:
-            seen.add(key)
-            sources.append({"source": src, "page": page, "snippet": snippet[:280]})
-    return sources
-
-def assemble_report_markdown(topic, report_sections, is_rag_mode=False):
-    """Assembles the full Markdown report from sections and optional RAG references."""
-    header = f"# {topic}" if is_rag_mode else f"# Your In-Depth Research Report: {topic}"
-    body_parts = []
-    all_refs = {}
-    for sec in report_sections:
-        sec_text = f"## {sec['title']}\n\n{sec['content']}"
-        sec_sources = sec.get("sources") or []
-        if sec_sources:
-            cite_labels = [f"{s['source']} (p. {s['page']})" for s in sec_sources]
-            sec_text += "\n\n*Sources: " + ", ".join(cite_labels) + "*"
-            for s in sec_sources:
-                all_refs.setdefault(s["source"], set()).add(s["page"])
-        body_parts.append(sec_text)
-
-    if all_refs:
-        ref_lines = ["## References", ""]
-        for idx, (src, pages) in enumerate(sorted(all_refs.items()), start=1):
-            sorted_pages = ", ".join(str(p) for p in sorted(pages))
-            ref_lines.append(f"{idx}. **{src}** — Pages: {sorted_pages}")
-        body_parts.append("\n".join(ref_lines))
-
-    return f"{header}\n\n" + "\n\n".join(body_parts)
-
-def compute_report_stats(report_text, sections_count=0):
-    """Computes word count, estimated page count (~400 words/page), and reading time."""
-    words = len(re.findall(r'\b\w+\b', report_text or ""))
-    est_pages = max(1, round(words / 400, 1)) if words else 0
-    reading_mins = max(1, round(words / 200)) if words else 0
-    return {
-        "words": words,
-        "est_pages": est_pages,
-        "reading_mins": reading_mins,
-        "sections": sections_count,
-    }
 
 def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
     llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
@@ -760,7 +399,11 @@ def main():
         col1, col2, col3, col4 = st.columns(4)
         
         with col1:
-            pdf_bytes = create_download_pdf(st.session_state.final_report, st.session_state.report_topic)
+            pdf_bytes = create_download_pdf(
+                st.session_state.final_report,
+                st.session_state.report_topic,
+                on_error=st.error,
+            )
             if pdf_bytes:
                 st.download_button(
                     label="⬇️ Download as PDF", 

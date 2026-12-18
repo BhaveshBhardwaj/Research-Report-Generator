@@ -1,5 +1,4 @@
 streamlit
-PyPDF2
 langchain
 langchain-community
 langchain-groq
