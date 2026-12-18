@@ -317,6 +317,18 @@ def assemble_report_markdown(topic, report_sections, is_rag_mode=False):
 
     return f"{header}\n\n" + "\n\n".join(body_parts)
 
+def compute_report_stats(report_text, sections_count=0):
+    """Computes word count, estimated page count (~400 words/page), and reading time."""
+    words = len(re.findall(r'\b\w+\b', report_text or ""))
+    est_pages = max(1, round(words / 400, 1)) if words else 0
+    reading_mins = max(1, round(words / 200)) if words else 0
+    return {
+        "words": words,
+        "est_pages": est_pages,
+        "reading_mins": reading_mins,
+        "sections": sections_count,
+    }
+
 def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
     llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
@@ -343,6 +355,7 @@ def main():
         st.session_state.is_rag_mode = False
         st.session_state.pending_topic = ""
         st.session_state.report_sections = []
+        st.session_state.qa_history = []
 
     with st.sidebar:
         st.header("⚙️ Configuration")
@@ -468,20 +481,91 @@ def main():
                 st.session_state.report_sections = report_sections
                 st.session_state.final_report = final_report
                 st.session_state.report_topic = current_topic
+                st.session_state.qa_history = []
                 st.session_state.report_generated = True
                 st.rerun()
 
     if st.session_state.report_generated:
         st.subheader("🎉 Your Detailed Research Report is Ready!")
-        st.markdown(st.session_state.final_report)
 
-        if any(sec.get("sources") for sec in st.session_state.get("report_sections", [])):
-            with st.expander("📚 Source Citations & Retrieved Evidence", expanded=False):
-                for sec in st.session_state.report_sections:
-                    if sec.get("sources"):
-                        st.markdown(f"**{sec['title']}**")
-                        for s in sec["sources"]:
-                            st.caption(f"📄 `{s['source']}` (Page {s['page']}): {s['snippet']}...")
+        stats = compute_report_stats(st.session_state.final_report, len(st.session_state.get("report_sections", [])))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Word Count", f"{stats['words']:,}")
+        m2.metric("Est. Pages", stats["est_pages"])
+        m3.metric("Reading Time", f"~{stats['reading_mins']} min")
+        m4.metric("Sections", stats["sections"])
+
+        tab_report, tab_refine, tab_qa = st.tabs(["📄 Full Report", "✏️ Refine Sections", "💬 Ask Follow-up Questions"])
+
+        with tab_report:
+            st.markdown(st.session_state.final_report)
+            if any(sec.get("sources") for sec in st.session_state.get("report_sections", [])):
+                with st.expander("📚 Source Citations & Retrieved Evidence", expanded=False):
+                    for sec in st.session_state.report_sections:
+                        if sec.get("sources"):
+                            st.markdown(f"**{sec['title']}**")
+                            for s in sec["sources"]:
+                                st.caption(f"📄 `{s['source']}` (Page {s['page']}): {s['snippet']}...")
+
+        with tab_refine:
+            sections = st.session_state.get("report_sections", [])
+            if sections:
+                sec_labels = [s["title"] for s in sections]
+                selected_idx = st.selectbox("Select a section to regenerate or refine:", range(len(sec_labels)), format_func=lambda idx: sec_labels[idx])
+                refine_feedback = st.text_input("Refinement instructions (optional):", placeholder="e.g., 'Add more concrete examples and make it more concise.'")
+                if st.button("🔄 Regenerate Selected Section"):
+                    if not groq_api_key:
+                        st.error("A Groq API Key is required.")
+                    else:
+                        target_sec = sections[selected_idx]
+                        clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', target_sec["title"]).strip()
+                        extra_note = f"REFINEMENT FEEDBACK: {refine_feedback}" if refine_feedback.strip() else ""
+                        with st.spinner(f"Regenerating '{clean_title}'..."):
+                            if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                                regen_prompt = f"""As a research analyst, rewrite a comprehensive section on: "{{input}}". {instruction_addition} {extra_note} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
+                                regen_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, regen_prompt, model_name, temperature)
+                                resp = regen_chain.invoke({"input": clean_title})
+                                sections[selected_idx]["content"] = resp["answer"]
+                                sections[selected_idx]["sources"] = format_section_sources(resp.get("context", []))
+                            else:
+                                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                                regen_prompt = PromptTemplate.from_template(
+                                    f"As a research analyst, rewrite a comprehensive section on: '{{section}}'. Report topic: '{st.session_state.report_topic}'. {instruction_addition} {extra_note} DO NOT write a title."
+                                )
+                                resp = (regen_prompt | llm).invoke({"section": clean_title})
+                                sections[selected_idx]["content"] = resp.content
+                            st.session_state.report_sections = sections
+                            st.session_state.final_report = assemble_report_markdown(
+                                st.session_state.report_topic, sections, is_rag_mode=st.session_state.is_rag_mode
+                            )
+                            st.rerun()
+
+        with tab_qa:
+            for msg in st.session_state.qa_history:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+            user_question = st.chat_input("Ask a question about this report or the uploaded documents...")
+            if user_question:
+                if not groq_api_key:
+                    st.error("A Groq API Key is required.")
+                else:
+                    st.session_state.qa_history.append({"role": "user", "content": user_question})
+                    with st.spinner("Thinking..."):
+                        if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                            qa_prompt = "Answer the user's question accurately using the provided CONTEXT. Cite sources when possible.\nCONTEXT: {context}\nQUESTION: {input}"
+                            qa_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, qa_prompt, model_name, temperature)
+                            ans = qa_chain.invoke({"input": user_question})["answer"]
+                        else:
+                            llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                            qa_prompt = PromptTemplate.from_template(
+                                "Answer the question based on the research report below.\nREPORT:\n{report}\n\nQUESTION: {question}"
+                            )
+                            ans = (qa_prompt | llm).invoke({
+                                "report": st.session_state.final_report[:12000],
+                                "question": user_question,
+                            }).content
+                    st.session_state.qa_history.append({"role": "assistant", "content": ans})
+                    st.rerun()
         
         col1, col2, col3 = st.columns(3)
         
