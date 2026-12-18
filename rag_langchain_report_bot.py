@@ -17,6 +17,7 @@ import io
 from fpdf import FPDF
 import unicodedata
 import docx
+import html as html_lib
 from dotenv import load_dotenv
 
 try:
@@ -189,6 +190,94 @@ def create_download_pdf(report_content, topic="AI Research Report"):
             pdf.multi_cell(0, 6.5, strip_inline_markdown(cleaned), 0, 'L')
 
     return bytes(pdf.output())
+
+def _format_inline_html(text):
+    """Escapes HTML and converts inline markdown (**bold**, *italic*, `code`) to HTML tags."""
+    escaped = html_lib.escape(text)
+    escaped = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', escaped)
+    escaped = re.sub(r'\*(.+?)\*', r'<em>\1</em>', escaped)
+    escaped = re.sub(r'`(.+?)`', r'<code>\1</code>', escaped)
+    return escaped
+
+def create_download_html(report_content, topic="AI Research Report"):
+    """Generates a standalone styled HTML document from the markdown report."""
+    safe_topic = html_lib.escape(topic or "AI Research Report")
+    body_lines = re.sub(r'^#.*?\n+', '', report_content or "", count=1).strip().splitlines()
+    html_parts = []
+    in_ul = False
+    in_ol = False
+
+    def close_lists():
+        nonlocal in_ul, in_ol
+        if in_ul:
+            html_parts.append("</ul>")
+            in_ul = False
+        if in_ol:
+            html_parts.append("</ol>")
+            in_ol = False
+
+    for raw_line in body_lines:
+        line = raw_line.strip()
+        if not line:
+            close_lists()
+            continue
+        if line.startswith('#### '):
+            close_lists()
+            html_parts.append(f"<h4>{_format_inline_html(line[5:])}</h4>")
+        elif line.startswith('### '):
+            close_lists()
+            html_parts.append(f"<h3>{_format_inline_html(line[4:])}</h3>")
+        elif line.startswith('## '):
+            close_lists()
+            html_parts.append(f"<h2>{_format_inline_html(line[3:])}</h2>")
+        elif re.match(r'^[-*]\s+', line):
+            if in_ol:
+                html_parts.append("</ol>")
+                in_ol = False
+            if not in_ul:
+                html_parts.append("<ul>")
+                in_ul = True
+            item = re.sub(r'^[-*]\s+', '', line)
+            html_parts.append(f"<li>{_format_inline_html(item)}</li>")
+        elif re.match(r'^\d+[.)]\s+', line):
+            if in_ul:
+                html_parts.append("</ul>")
+                in_ul = False
+            if not in_ol:
+                html_parts.append("<ol>")
+                in_ol = True
+            item = re.sub(r'^\d+[.)]\s+', '', line)
+            html_parts.append(f"<li>{_format_inline_html(item)}</li>")
+        else:
+            close_lists()
+            html_parts.append(f"<p>{_format_inline_html(line)}</p>")
+
+    close_lists()
+    body_html = "\n".join(html_parts)
+    doc_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_topic}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 860px; margin: 40px auto; padding: 0 24px; line-height: 1.7; color: #1f2937; background: #ffffff; }}
+    h1 {{ font-size: 2.1rem; border-bottom: 2px solid #e5e7eb; padding-bottom: 12px; color: #111827; }}
+    h2 {{ font-size: 1.5rem; margin-top: 2rem; color: #1e3a8a; }}
+    h3 {{ font-size: 1.2rem; margin-top: 1.4rem; color: #374151; }}
+    p {{ margin: 0.75rem 0; }}
+    ul, ol {{ padding-left: 1.5rem; margin: 0.75rem 0; }}
+    code {{ background: #f3f4f6; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }}
+    .meta {{ color: #6b7280; font-size: 0.9rem; margin-bottom: 2rem; }}
+  </style>
+</head>
+<body>
+  <h1>{safe_topic}</h1>
+  <div class="meta">AI-Generated Research Report &middot; {time.strftime('%Y-%m-%d')}</div>
+  {body_html}
+</body>
+</html>"""
+    return doc_html.encode("utf-8")
 
 def create_download_docx(report_content, topic="AI Research Report"):
     """
@@ -435,6 +524,7 @@ def main():
         st.session_state.pending_topic = ""
         st.session_state.report_sections = []
         st.session_state.qa_history = []
+        st.session_state.report_history = []
 
     with st.sidebar:
         st.header("⚙️ Configuration")
@@ -455,6 +545,20 @@ def main():
         page_count = st.number_input("Desired Number of Pages:", min_value=1, max_value=200, value=10, step=1)
         enable_ocr = st.checkbox("Enable OCR for PDF images", value=True, help="Extract text from embedded images in PDFs using Tesseract.")
         user_instructions = st.text_area("Optional Instructions:", height=150, placeholder="e.g., 'Focus on financial analysis.'")
+
+        if st.session_state.get("report_history"):
+            st.divider()
+            st.subheader("🕘 Session Report History")
+            for idx, item in enumerate(reversed(st.session_state.report_history)):
+                label = f"{item['topic'][:32]} ({item['timestamp']})"
+                if st.button(label, key=f"history_btn_{idx}", use_container_width=True):
+                    st.session_state.final_report = item["report"]
+                    st.session_state.report_topic = item["topic"]
+                    st.session_state.report_sections = item["sections"]
+                    st.session_state.is_rag_mode = item["is_rag_mode"]
+                    st.session_state.qa_history = []
+                    st.session_state.report_generated = True
+                    st.rerun()
 
     st.subheader("Step 1: Provide Content Source")
     report_topic = st.text_input("Report Topic / Title (optional when uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
@@ -561,6 +665,13 @@ def main():
                 st.session_state.final_report = final_report
                 st.session_state.report_topic = current_topic
                 st.session_state.qa_history = []
+                st.session_state.report_history.append({
+                    "topic": current_topic,
+                    "report": final_report,
+                    "sections": report_sections,
+                    "is_rag_mode": st.session_state.is_rag_mode,
+                    "timestamp": time.strftime("%H:%M:%S"),
+                })
                 st.session_state.report_generated = True
                 st.rerun()
 
@@ -646,7 +757,7 @@ def main():
                     st.session_state.qa_history.append({"role": "assistant", "content": ans})
                     st.rerun()
         
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns(4)
         
         with col1:
             pdf_bytes = create_download_pdf(st.session_state.final_report, st.session_state.report_topic)
@@ -676,6 +787,16 @@ def main():
                 data=st.session_state.final_report.encode('utf-8'),
                 file_name=slugify_filename(st.session_state.report_topic, "md"),
                 mime="text/markdown",
+                use_container_width=True
+            )
+
+        with col4:
+            html_bytes = create_download_html(st.session_state.final_report, st.session_state.report_topic)
+            st.download_button(
+                label="⬇️ Download as HTML",
+                data=html_bytes,
+                file_name=slugify_filename(st.session_state.report_topic, "html"),
+                mime="text/html",
                 use_container_width=True
             )
 
