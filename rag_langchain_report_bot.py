@@ -17,6 +17,24 @@ import io
 from fpdf import FPDF
 import unicodedata
 import docx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+AVAILABLE_MODELS = [
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "qwen/qwen3-32b",
+    "Custom...",
+]
+
+REPORT_TONES = {
+    "Academic / Research": "Write in a formal, objective academic style with rigorous analysis and clear structure.",
+    "Executive Summary": "Write in a concise, decision-oriented executive style highlighting key takeaways and business impact.",
+    "Technical Deep-Dive": "Write in a detailed technical style covering architecture, mechanisms, trade-offs, and implementation details.",
+    "Market Analysis": "Write in an analytical market-research style focusing on trends, competitive landscape, and data-backed insights.",
+}
 
 def deep_clean_text(text):
     """
@@ -174,8 +192,8 @@ def get_vector_store(text_chunks):
         st.error(f"Failed to create vector store: {e}")
         return None
 
-def create_rag_chain(vector_store, groq_api_key, prompt_template):
-    llm = ChatGroq(groq_api_key=groq_api_key, model_name="meta-llama/llama-4-maverick-17b-128e-instruct")
+def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
+    llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
     retriever = vector_store.as_retriever(search_type="mmr", search_kwargs={"k": 5})
     combine_docs_chain = create_stuff_documents_chain(llm, prompt)
@@ -197,12 +215,25 @@ def main():
 
     with st.sidebar:
         st.header("⚙️ Configuration")
-        groq_api_key = st.text_input("Enter your Groq API Key:", type="password")
+        env_api_key = os.getenv("GROQ_API_KEY", "")
+        groq_api_key = st.text_input(
+            "Enter your Groq API Key:",
+            value=env_api_key,
+            type="password",
+            help="Auto-loaded from GROQ_API_KEY environment variable or .env if set.",
+        )
+        selected_model = st.selectbox("Select Groq Model:", AVAILABLE_MODELS, index=0)
+        if selected_model == "Custom...":
+            model_name = st.text_input("Custom Model ID:", value="meta-llama/llama-4-maverick-17b-128e-instruct")
+        else:
+            model_name = selected_model
+        temperature = st.slider("Creativity (Temperature):", min_value=0.0, max_value=1.0, value=0.3, step=0.05)
+        report_tone = st.selectbox("Report Tone / Style:", list(REPORT_TONES.keys()), index=0)
         page_count = st.number_input("Desired Number of Pages:", min_value=1, max_value=200, value=10, step=1)
         user_instructions = st.text_area("Optional Instructions:", height=150, placeholder="e.g., 'Focus on financial analysis.'")
 
     st.subheader("Step 1: Provide Content Source")
-    report_topic = st.text_input("Enter a Topic (if not uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
+    report_topic = st.text_input("Report Topic / Title (optional when uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
     uploaded_files = st.file_uploader("OR Upload PDF Document(s) with OCR (Optional)", type="pdf", accept_multiple_files=True)
 
     if st.button("Generate Detailed Report"):
@@ -212,15 +243,20 @@ def main():
         final_report = ""
         current_topic = ""
 
+        tone_instruction = REPORT_TONES.get(report_tone, "")
+        instruction_parts = [tone_instruction]
+        if user_instructions:
+            instruction_parts.append(f'USER INSTRUCTIONS: "{user_instructions}"')
+        instruction_addition = " ".join(part for part in instruction_parts if part)
+
         if uploaded_files:
             with st.spinner("Processing documents with OCR and generating RAG report..."):
                 text_chunks = process_pdf(uploaded_files)
                 if text_chunks:
                     vector_store = get_vector_store(text_chunks)
                     if vector_store:
-                        instruction_addition = f"USER INSTRUCTIONS: \"{user_instructions}\"" if user_instructions else ""
                         outline_prompt = f"""Based on the provided context, generate a detailed table of contents for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
-                        outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt)
+                        outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt, model_name, temperature)
                         toc = outline_chain.invoke({"input": "Generate a table of contents."})['answer']
                         with st.expander("Generated Table of Contents", expanded=True): st.markdown(toc)
                         section_titles = re.findall(r'^\s*[\d\w]+\..*$', toc, re.MULTILINE)
@@ -228,7 +264,7 @@ def main():
                         full_report_list = []
                         words_per_section = (page_count * 400) // len(section_titles) if section_titles else 500
                         section_prompt = f"""As a research analyst, write a comprehensive section on: "{{input}}". Write about {words_per_section} words. Use the CONTEXT to elaborate. {instruction_addition} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
-                        section_chain = create_rag_chain(vector_store, groq_api_key, section_prompt)
+                        section_chain = create_rag_chain(vector_store, groq_api_key, section_prompt, model_name, temperature)
                         progress_bar = st.progress(0, text="Generating report sections...")
                         for i, title in enumerate(section_titles):
                             clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
@@ -236,12 +272,11 @@ def main():
                             response = section_chain.invoke({"input": clean_title})
                             full_report_list.append(f"## {title}\n\n{response['answer']}")
                             progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                        final_report = "# Your In-Depth Research Report\n\n" + "\n\n".join(full_report_list)
-                        current_topic = "RAG-Generated Research Report"
+                        current_topic = report_topic.strip() if report_topic.strip() else "RAG-Generated Research Report"
+                        final_report = f"# {current_topic}\n\n" + "\n\n".join(full_report_list)
         else:
             with st.spinner(f"Generating a new report on '{report_topic}'..."):
-                llm = ChatGroq(groq_api_key=groq_api_key, model_name="meta-llama/llama-4-maverick-17b-128e-instruct")
-                instruction_addition = f"USER INSTRUCTIONS: \"{user_instructions}\"" if user_instructions else ""
+                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
                 outline_prompt = PromptTemplate.from_template(f"Generate a detailed table of contents for a report of about {page_count} pages on the topic: '{{topic}}'. {instruction_addition}")
                 outline_chain = outline_prompt | llm
                 toc = outline_chain.invoke({"topic": report_topic}).content
