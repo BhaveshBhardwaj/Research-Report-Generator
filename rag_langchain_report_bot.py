@@ -1,7 +1,6 @@
 import streamlit as st
 import os
 import time
-from PyPDF2 import PdfReader
 from langchain.text_splitter import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
@@ -14,168 +13,131 @@ import fitz  # PyMuPDF
 from PIL import Image
 import pytesseract
 import io
-from fpdf import FPDF
-import unicodedata
 import docx
+from dotenv import load_dotenv
 
-def deep_clean_text(text):
-    """
-    Performs a deep cleaning of the text to remove all non-printable and problematic
-    Unicode characters that can cause crashes in PDF generation libraries.
-    """
-    if not isinstance(text, str):
-        return ""
-    text = unicodedata.normalize('NFKD', text)
-    cleaned_chars = []
-    for char in text:
-        category = unicodedata.category(char)
-        if category.startswith(('L', 'N', 'P', 'S', 'Z')):
-            cleaned_chars.append(char)
-    return "".join(cleaned_chars)
+from core.utils import (
+    assemble_report_markdown,
+    compute_report_stats,
+    format_section_sources,
+    parse_toc_sections,
+    slugify_filename,
+)
+from core.exporters import (
+    create_download_docx,
+    create_download_html,
+    create_download_pdf,
+)
 
-class PDF(FPDF):
-    def __init__(self, font_family='DejaVu', topic=""):
-        super().__init__()
-        self.font_family = font_family
-        self.topic = topic
+try:
+    from langchain_core.documents import Document
+except ImportError:
+    from langchain.schema import Document
 
-    def header(self):
-        if self.page_no() == 1:
-            return
-        self.set_font(self.font_family, '', 9)
-        self.cell(0, 10, self.topic, 0, 0, 'L')
-        self.ln(10)
+load_dotenv()
 
-    def footer(self):
-        if self.page_no() == 1:
-            return
-        self.set_y(-15)
-        self.set_font(self.font_family, 'I', 8)
-        self.cell(0, 10, f'Page {self.page_no() - 1}', 0, 0, 'C')
+AVAILABLE_MODELS = [
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "qwen/qwen3-32b",
+    "Custom...",
+]
 
-def create_download_pdf(report_content, topic="AI Research Report"):
-    """
-    Generates a well-formatted, Unicode-aware PDF with a title page, headers,
-    footers, and proper page breaks.
-    """
-    cleaned_topic = deep_clean_text(topic)
-    pdf = PDF(topic=cleaned_topic)
-    
+REPORT_TONES = {
+    "Academic / Research": "Write in a formal, objective academic style with rigorous analysis and clear structure.",
+    "Executive Summary": "Write in a concise, decision-oriented executive style highlighting key takeaways and business impact.",
+    "Technical Deep-Dive": "Write in a detailed technical style covering architecture, mechanisms, trade-offs, and implementation details.",
+    "Market Analysis": "Write in an analytical market-research style focusing on trends, competitive landscape, and data-backed insights.",
+}
+
+def is_tesseract_available():
+    """Returns True if the Tesseract OCR binary is accessible."""
     try:
-        pdf.add_font('DejaVu', '', 'dejavu-sans/DejaVuSans.ttf', uni=True)
-        pdf.add_font('DejaVu', 'B', 'dejavu-sans/DejaVuSans-Bold.ttf', uni=True)
-        pdf.add_font('DejaVu', 'I', 'dejavu-sans/DejaVuSans-Oblique.ttf', uni=True)
-    except RuntimeError:
-        st.error("CRITICAL: DejaVu font files not found. Please ensure 'dejavu-sans' folder exists with the required .ttf files.")
-        return None
+        pytesseract.get_tesseract_version()
+        return True
+    except Exception:
+        return False
 
-    pdf.add_page()
-    pdf.set_font('DejaVu', 'B', 24)
-    pdf.ln(60)
-    pdf.multi_cell(0, 15, cleaned_topic, 0, 'C')
-    pdf.ln(10)
-    pdf.set_font('DejaVu', '', 14)
-    pdf.multi_cell(0, 10, "An AI-Generated Research Analysis", 0, 'C')
-    pdf.set_y(-30)
-    pdf.set_font('DejaVu', '', 10)
-    pdf.multi_cell(0, 10, f"Generated on: {time.strftime('%Y-%m-%d')}", 0, 'C')
-
-    pdf.add_page()
-    pdf.set_auto_page_break(auto=True, margin=25)
-    
-    report_body = re.sub(r'#.*?\n+', '', report_content, count=1).strip()
-    blocks = re.split(r'\n\s*\n', report_body)
-
-    for block in blocks:
-        block = block.strip()
-        if not block: continue
-        cleaned_block = deep_clean_text(block)
-        is_heading = cleaned_block.startswith('## ')
-        
-        if is_heading and pdf.get_y() > (297 - 50):
-             pdf.add_page()
-
-        if is_heading:
-            pdf.ln(8)
-            pdf.set_font('DejaVu', 'B', 16)
-            pdf.multi_cell(0, 8, cleaned_block.replace('## ', ''), 0, 'L')
-            pdf.ln(4)
-        else:
-            pdf.set_font('DejaVu', '', 12)
-            pdf.multi_cell(0, 7, cleaned_block, 0, 'L')
-            pdf.ln(3)
-
-    return bytes(pdf.output())
-
-def create_download_docx(report_content, topic="AI Research Report"):
+def process_documents(uploaded_files, enable_ocr=True):
     """
-    Generates a .docx file from the report string and returns its bytes.
+    Extracts text from PDF, DOCX, TXT, and MD files into chunked LangChain Documents
+    preserving source filename and page number metadata.
     """
-    document = docx.Document()
-    cleaned_topic = deep_clean_text(topic)
-    
-    document.add_heading(cleaned_topic, level=0)
-    
-    report_body = re.sub(r'#.*?\n+', '', report_content, count=1).strip()
-    blocks = re.split(r'\n\s*\n', report_body)
+    if not uploaded_files:
+        return []
 
-    for block in blocks:
-        block = block.strip()
-        if not block: continue
-        
-        cleaned_block = deep_clean_text(block)
-        
-        if cleaned_block.startswith('## '):
-            document.add_heading(cleaned_block.replace('## ', ''), level=2)
-        else:
-            document.add_paragraph(cleaned_block)
-            
-    buffer = io.BytesIO()
-    document.save(buffer)
-    buffer.seek(0)
-    return buffer.getvalue()
+    ocr_active = enable_ocr and is_tesseract_available()
+    if enable_ocr and not ocr_active:
+        st.warning("Tesseract OCR binary not found on PATH. Continuing with native text extraction only.")
 
-def process_pdf(pdf_files):
-    if not pdf_files: return []
-    full_text = ""
-    st.write("Extracting text and performing OCR on images...")
+    raw_docs = []
+    status_label = "Extracting text and performing OCR on images..." if ocr_active else "Extracting text from documents..."
+    st.write(status_label)
     progress_bar = st.progress(0)
-    for i, pdf_file in enumerate(pdf_files):
-        try:
-            doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
-            for page_num in range(len(doc)):
-                page = doc.load_page(page_num)
-                full_text += page.get_text()
-                image_list = page.get_images(full=True)
-                for img_index, img in enumerate(image_list):
-                    xref = img[0]
-                    base_image = doc.extract_image(xref)
-                    image_bytes = base_image["image"]
-                    try:
-                        image = Image.open(io.BytesIO(image_bytes))
-                        ocr_text = pytesseract.image_to_string(image)
-                        if ocr_text.strip():
-                            full_text += f"\n[OCR Text from Image on page {page_num + 1}]:\n{ocr_text}\n"
-                    except Exception:
-                        pass
-            doc.close()
-        except Exception as e:
-            st.error(f"Error processing {pdf_file.name}: {e}")
-        progress_bar.progress((i + 1) / len(pdf_files))
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
-    return text_splitter.split_text(text=full_text)
 
-def get_vector_store(text_chunks):
-    if not text_chunks: return None
+    for i, uploaded_file in enumerate(uploaded_files):
+        filename = uploaded_file.name
+        ext = os.path.splitext(filename)[1].lower()
+        try:
+            file_bytes = uploaded_file.read()
+            if ext == ".pdf":
+                doc = fitz.open(stream=file_bytes, filetype="pdf")
+                for page_num in range(len(doc)):
+                    page = doc.load_page(page_num)
+                    page_text = page.get_text() or ""
+                    if ocr_active:
+                        for img in page.get_images(full=True):
+                            xref = img[0]
+                            base_image = doc.extract_image(xref)
+                            try:
+                                image = Image.open(io.BytesIO(base_image["image"]))
+                                ocr_text = pytesseract.image_to_string(image)
+                                if ocr_text.strip():
+                                    page_text += f"\n[OCR Text from Image on page {page_num + 1}]:\n{ocr_text}\n"
+                            except Exception:
+                                pass
+                    if page_text.strip():
+                        raw_docs.append(Document(page_content=page_text, metadata={"source": filename, "page": page_num + 1}))
+                doc.close()
+            elif ext == ".docx":
+                word_doc = docx.Document(io.BytesIO(file_bytes))
+                paragraphs = [p.text for p in word_doc.paragraphs if p.text.strip()]
+                for table in word_doc.tables:
+                    for row in table.rows:
+                        row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                        if row_text:
+                            paragraphs.append(row_text)
+                full_text = "\n".join(paragraphs)
+                if full_text.strip():
+                    raw_docs.append(Document(page_content=full_text, metadata={"source": filename, "page": 1}))
+            elif ext in (".txt", ".md"):
+                text_content = file_bytes.decode("utf-8", errors="replace")
+                if text_content.strip():
+                    raw_docs.append(Document(page_content=text_content, metadata={"source": filename, "page": 1}))
+            else:
+                st.warning(f"Unsupported file type skipped: {filename}")
+        except Exception as e:
+            st.error(f"Error processing {filename}: {e}")
+        progress_bar.progress((i + 1) / len(uploaded_files))
+
+    if not raw_docs:
+        return []
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
+    return text_splitter.split_documents(raw_docs)
+
+def get_vector_store(doc_chunks):
+    if not doc_chunks:
+        return None
     try:
         embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-        return FAISS.from_texts(text_chunks, embedding=embeddings)
+        return FAISS.from_documents(doc_chunks, embedding=embeddings)
     except Exception as e:
         st.error(f"Failed to create vector store: {e}")
         return None
 
-def create_rag_chain(vector_store, groq_api_key, prompt_template):
-    llm = ChatGroq(groq_api_key=groq_api_key, model_name="meta-llama/llama-4-maverick-17b-128e-instruct")
+def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
+    llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
     retriever = vector_store.as_retriever(search_type="mmr", search_kwargs={"k": 5})
     combine_docs_chain = create_stuff_documents_chain(llm, prompt)
@@ -194,93 +156,259 @@ def main():
         st.session_state.report_generated = False
         st.session_state.final_report = ""
         st.session_state.report_topic = ""
+    if 'toc_sections_text' not in st.session_state:
+        st.session_state.toc_sections_text = ""
+        st.session_state.vector_store = None
+        st.session_state.is_rag_mode = False
+        st.session_state.pending_topic = ""
+        st.session_state.report_sections = []
+        st.session_state.qa_history = []
+        st.session_state.report_history = []
 
     with st.sidebar:
         st.header("⚙️ Configuration")
-        groq_api_key = st.text_input("Enter your Groq API Key:", type="password")
+        env_api_key = os.getenv("GROQ_API_KEY", "")
+        groq_api_key = st.text_input(
+            "Enter your Groq API Key:",
+            value=env_api_key,
+            type="password",
+            help="Auto-loaded from GROQ_API_KEY environment variable or .env if set.",
+        )
+        selected_model = st.selectbox("Select Groq Model:", AVAILABLE_MODELS, index=0)
+        if selected_model == "Custom...":
+            model_name = st.text_input("Custom Model ID:", value="meta-llama/llama-4-maverick-17b-128e-instruct")
+        else:
+            model_name = selected_model
+        temperature = st.slider("Creativity (Temperature):", min_value=0.0, max_value=1.0, value=0.3, step=0.05)
+        report_tone = st.selectbox("Report Tone / Style:", list(REPORT_TONES.keys()), index=0)
         page_count = st.number_input("Desired Number of Pages:", min_value=1, max_value=200, value=10, step=1)
+        enable_ocr = st.checkbox("Enable OCR for PDF images", value=True, help="Extract text from embedded images in PDFs using Tesseract.")
         user_instructions = st.text_area("Optional Instructions:", height=150, placeholder="e.g., 'Focus on financial analysis.'")
 
-    st.subheader("Step 1: Provide Content Source")
-    report_topic = st.text_input("Enter a Topic (if not uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
-    uploaded_files = st.file_uploader("OR Upload PDF Document(s) with OCR (Optional)", type="pdf", accept_multiple_files=True)
+        if st.session_state.get("report_history"):
+            st.divider()
+            st.subheader("🕘 Session Report History")
+            for idx, item in enumerate(reversed(st.session_state.report_history)):
+                label = f"{item['topic'][:32]} ({item['timestamp']})"
+                if st.button(label, key=f"history_btn_{idx}", use_container_width=True):
+                    st.session_state.final_report = item["report"]
+                    st.session_state.report_topic = item["topic"]
+                    st.session_state.report_sections = item["sections"]
+                    st.session_state.is_rag_mode = item["is_rag_mode"]
+                    st.session_state.qa_history = []
+                    st.session_state.report_generated = True
+                    st.rerun()
 
-    if st.button("Generate Detailed Report"):
-        if not groq_api_key: st.error("A Groq API Key is required."); return
-        if not uploaded_files and not report_topic: st.error("Please upload PDFs or enter a topic."); return
-        
-        final_report = ""
-        current_topic = ""
+    st.subheader("Step 1: Provide Content Source")
+    report_topic = st.text_input("Report Topic / Title (optional when uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
+    uploaded_files = st.file_uploader(
+        "OR Upload Document(s) — PDF, DOCX, TXT, MD (Optional)",
+        type=["pdf", "docx", "txt", "md"],
+        accept_multiple_files=True,
+    )
+
+    tone_instruction = REPORT_TONES.get(report_tone, "")
+    instruction_parts = [tone_instruction]
+    if user_instructions:
+        instruction_parts.append(f'USER INSTRUCTIONS: "{user_instructions}"')
+    instruction_addition = " ".join(part for part in instruction_parts if part)
+
+    if st.button("1️⃣ Generate Outline (TOC)"):
+        if not groq_api_key:
+            st.error("A Groq API Key is required.")
+            return
+        if not uploaded_files and not report_topic:
+            st.error("Please upload document(s) or enter a topic.")
+            return
 
         if uploaded_files:
-            with st.spinner("Processing documents with OCR and generating RAG report..."):
-                text_chunks = process_pdf(uploaded_files)
-                if text_chunks:
-                    vector_store = get_vector_store(text_chunks)
+            with st.spinner("Processing documents and generating outline..."):
+                doc_chunks = process_documents(uploaded_files, enable_ocr=enable_ocr)
+                if doc_chunks:
+                    vector_store = get_vector_store(doc_chunks)
                     if vector_store:
-                        instruction_addition = f"USER INSTRUCTIONS: \"{user_instructions}\"" if user_instructions else ""
-                        outline_prompt = f"""Based on the provided context, generate a detailed table of contents for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
-                        outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt)
+                        outline_prompt = f"""Based on the provided context, generate a clean numbered table of contents (one section per line, no extra commentary) for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
+                        outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt, model_name, temperature)
                         toc = outline_chain.invoke({"input": "Generate a table of contents."})['answer']
-                        with st.expander("Generated Table of Contents", expanded=True): st.markdown(toc)
-                        section_titles = re.findall(r'^\s*[\d\w]+\..*$', toc, re.MULTILINE)
-                        if not section_titles: section_titles = [line.strip() for line in toc.split('\n') if line.strip() and len(line.strip()) > 5]
-                        full_report_list = []
-                        words_per_section = (page_count * 400) // len(section_titles) if section_titles else 500
-                        section_prompt = f"""As a research analyst, write a comprehensive section on: "{{input}}". Write about {words_per_section} words. Use the CONTEXT to elaborate. {instruction_addition} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
-                        section_chain = create_rag_chain(vector_store, groq_api_key, section_prompt)
-                        progress_bar = st.progress(0, text="Generating report sections...")
-                        for i, title in enumerate(section_titles):
-                            clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
-                            st.write(f"-> Generating: {clean_title}")
-                            response = section_chain.invoke({"input": clean_title})
-                            full_report_list.append(f"## {title}\n\n{response['answer']}")
-                            progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                        final_report = "# Your In-Depth Research Report\n\n" + "\n\n".join(full_report_list)
-                        current_topic = "RAG-Generated Research Report"
+                        sections = parse_toc_sections(toc)
+                        st.session_state.vector_store = vector_store
+                        st.session_state.is_rag_mode = True
+                        st.session_state.pending_topic = report_topic.strip() if report_topic.strip() else "RAG-Generated Research Report"
+                        st.session_state.toc_sections_text = "\n".join(sections)
+                        st.session_state.report_generated = False
         else:
-            with st.spinner(f"Generating a new report on '{report_topic}'..."):
-                llm = ChatGroq(groq_api_key=groq_api_key, model_name="meta-llama/llama-4-maverick-17b-128e-instruct")
-                instruction_addition = f"USER INSTRUCTIONS: \"{user_instructions}\"" if user_instructions else ""
-                outline_prompt = PromptTemplate.from_template(f"Generate a detailed table of contents for a report of about {page_count} pages on the topic: '{{topic}}'. {instruction_addition}")
-                outline_chain = outline_prompt | llm
-                toc = outline_chain.invoke({"topic": report_topic}).content
-                with st.expander("Generated Table of Contents", expanded=True): st.markdown(toc)
-                section_titles = re.findall(r'^\s*[\d\w]+\..*$', toc, re.MULTILINE)
-                if not section_titles: section_titles = [line.strip() for line in toc.split('\n') if line.strip() and len(line.strip()) > 5]
-                full_report_list = []
-                words_per_section = (page_count * 400) // len(section_titles) if section_titles else 500
-                section_prompt = PromptTemplate.from_template(f"As a research analyst, write a comprehensive section on: '{{section}}'. The main report topic is '{report_topic}'. Write about {words_per_section} words. {instruction_addition} DO NOT write a title.")
+            with st.spinner(f"Generating outline for '{report_topic}'..."):
+                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                outline_prompt = PromptTemplate.from_template(
+                    f"Generate a clean numbered table of contents (one section per line, no extra commentary) for a report of about {page_count} pages on the topic: '{{topic}}'. {instruction_addition}"
+                )
+                toc = (outline_prompt | llm).invoke({"topic": report_topic}).content
+                sections = parse_toc_sections(toc)
+                st.session_state.vector_store = None
+                st.session_state.is_rag_mode = False
+                st.session_state.pending_topic = report_topic.strip()
+                st.session_state.toc_sections_text = "\n".join(sections)
+                st.session_state.report_generated = False
+
+    if st.session_state.toc_sections_text:
+        st.subheader("Step 2: Review & Edit Outline")
+        edited_toc = st.text_area(
+            "Edit, reorder, add, or remove sections (one section per line):",
+            value=st.session_state.toc_sections_text,
+            height=220,
+            key="toc_editor_area",
+        )
+        st.session_state.toc_sections_text = edited_toc
+
+        if st.button("2️⃣ Generate Detailed Report", type="primary"):
+            if not groq_api_key:
+                st.error("A Groq API Key is required.")
+                return
+            section_titles = [line.strip() for line in edited_toc.splitlines() if line.strip()]
+            if not section_titles:
+                st.error("Please include at least one section in the outline.")
+                return
+
+            words_per_section = (page_count * 400) // len(section_titles)
+            report_sections = []
+            progress_bar = st.progress(0, text="Generating report sections...")
+            current_topic = st.session_state.pending_topic or "AI Research Report"
+
+            if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                section_prompt = f"""As a research analyst, write a comprehensive section on: "{{input}}". Write about {words_per_section} words. Use the CONTEXT to elaborate. {instruction_addition} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
+                section_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, section_prompt, model_name, temperature)
+                for i, title in enumerate(section_titles):
+                    clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
+                    st.write(f"-> Generating: {clean_title}")
+                    response = section_chain.invoke({"input": clean_title})
+                    sec_sources = format_section_sources(response.get("context", []))
+                    report_sections.append({"title": title, "content": response['answer'], "sources": sec_sources})
+                    progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
+                final_report = assemble_report_markdown(current_topic, report_sections, is_rag_mode=True)
+            else:
+                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                section_prompt = PromptTemplate.from_template(
+                    f"As a research analyst, write a comprehensive section on: '{{section}}'. The main report topic is '{current_topic}'. Write about {words_per_section} words. {instruction_addition} DO NOT write a title."
+                )
                 section_chain = section_prompt | llm
-                progress_bar = st.progress(0, text="Generating report sections...")
                 for i, title in enumerate(section_titles):
                     clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
                     st.write(f"-> Generating: {clean_title}")
                     response = section_chain.invoke({"section": clean_title})
-                    full_report_list.append(f"## {title}\n\n{response.content}")
+                    report_sections.append({"title": title, "content": response.content, "sources": []})
                     progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                final_report = f"# Your In-Depth Research Report: {report_topic}\n\n" + "\n\n".join(full_report_list)
-                current_topic = report_topic
-        
-        if final_report:
-            st.session_state.final_report = final_report
-            st.session_state.report_topic = current_topic
-            st.session_state.report_generated = True
-            st.rerun()
+                final_report = assemble_report_markdown(current_topic, report_sections, is_rag_mode=False)
+
+            if final_report:
+                st.session_state.report_sections = report_sections
+                st.session_state.final_report = final_report
+                st.session_state.report_topic = current_topic
+                st.session_state.qa_history = []
+                st.session_state.report_history.append({
+                    "topic": current_topic,
+                    "report": final_report,
+                    "sections": report_sections,
+                    "is_rag_mode": st.session_state.is_rag_mode,
+                    "timestamp": time.strftime("%H:%M:%S"),
+                })
+                st.session_state.report_generated = True
+                st.rerun()
 
     if st.session_state.report_generated:
         st.subheader("🎉 Your Detailed Research Report is Ready!")
-        st.markdown(st.session_state.final_report)
+
+        stats = compute_report_stats(st.session_state.final_report, len(st.session_state.get("report_sections", [])))
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Word Count", f"{stats['words']:,}")
+        m2.metric("Est. Pages", stats["est_pages"])
+        m3.metric("Reading Time", f"~{stats['reading_mins']} min")
+        m4.metric("Sections", stats["sections"])
+
+        tab_report, tab_refine, tab_qa = st.tabs(["📄 Full Report", "✏️ Refine Sections", "💬 Ask Follow-up Questions"])
+
+        with tab_report:
+            st.markdown(st.session_state.final_report)
+            if any(sec.get("sources") for sec in st.session_state.get("report_sections", [])):
+                with st.expander("📚 Source Citations & Retrieved Evidence", expanded=False):
+                    for sec in st.session_state.report_sections:
+                        if sec.get("sources"):
+                            st.markdown(f"**{sec['title']}**")
+                            for s in sec["sources"]:
+                                st.caption(f"📄 `{s['source']}` (Page {s['page']}): {s['snippet']}...")
+
+        with tab_refine:
+            sections = st.session_state.get("report_sections", [])
+            if sections:
+                sec_labels = [s["title"] for s in sections]
+                selected_idx = st.selectbox("Select a section to regenerate or refine:", range(len(sec_labels)), format_func=lambda idx: sec_labels[idx])
+                refine_feedback = st.text_input("Refinement instructions (optional):", placeholder="e.g., 'Add more concrete examples and make it more concise.'")
+                if st.button("🔄 Regenerate Selected Section"):
+                    if not groq_api_key:
+                        st.error("A Groq API Key is required.")
+                    else:
+                        target_sec = sections[selected_idx]
+                        clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', target_sec["title"]).strip()
+                        extra_note = f"REFINEMENT FEEDBACK: {refine_feedback}" if refine_feedback.strip() else ""
+                        with st.spinner(f"Regenerating '{clean_title}'..."):
+                            if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                                regen_prompt = f"""As a research analyst, rewrite a comprehensive section on: "{{input}}". {instruction_addition} {extra_note} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
+                                regen_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, regen_prompt, model_name, temperature)
+                                resp = regen_chain.invoke({"input": clean_title})
+                                sections[selected_idx]["content"] = resp["answer"]
+                                sections[selected_idx]["sources"] = format_section_sources(resp.get("context", []))
+                            else:
+                                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                                regen_prompt = PromptTemplate.from_template(
+                                    f"As a research analyst, rewrite a comprehensive section on: '{{section}}'. Report topic: '{st.session_state.report_topic}'. {instruction_addition} {extra_note} DO NOT write a title."
+                                )
+                                resp = (regen_prompt | llm).invoke({"section": clean_title})
+                                sections[selected_idx]["content"] = resp.content
+                            st.session_state.report_sections = sections
+                            st.session_state.final_report = assemble_report_markdown(
+                                st.session_state.report_topic, sections, is_rag_mode=st.session_state.is_rag_mode
+                            )
+                            st.rerun()
+
+        with tab_qa:
+            for msg in st.session_state.qa_history:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+            user_question = st.chat_input("Ask a question about this report or the uploaded documents...")
+            if user_question:
+                if not groq_api_key:
+                    st.error("A Groq API Key is required.")
+                else:
+                    st.session_state.qa_history.append({"role": "user", "content": user_question})
+                    with st.spinner("Thinking..."):
+                        if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                            qa_prompt = "Answer the user's question accurately using the provided CONTEXT. Cite sources when possible.\nCONTEXT: {context}\nQUESTION: {input}"
+                            qa_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, qa_prompt, model_name, temperature)
+                            ans = qa_chain.invoke({"input": user_question})["answer"]
+                        else:
+                            llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                            qa_prompt = PromptTemplate.from_template(
+                                "Answer the question based on the research report below.\nREPORT:\n{report}\n\nQUESTION: {question}"
+                            )
+                            ans = (qa_prompt | llm).invoke({
+                                "report": st.session_state.final_report[:12000],
+                                "question": user_question,
+                            }).content
+                    st.session_state.qa_history.append({"role": "assistant", "content": ans})
+                    st.rerun()
         
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns(4)
         
         with col1:
-            pdf_bytes = create_download_pdf(st.session_state.final_report, st.session_state.report_topic)
+            pdf_bytes = create_download_pdf(
+                st.session_state.final_report,
+                st.session_state.report_topic,
+                on_error=st.error,
+            )
             if pdf_bytes:
                 st.download_button(
                     label="⬇️ Download as PDF", 
                     data=pdf_bytes, 
-                    file_name="report.pdf", 
+                    file_name=slugify_filename(st.session_state.report_topic, "pdf"), 
                     mime="application/pdf",
                     use_container_width=True
                 )
@@ -291,7 +419,7 @@ def main():
                 st.download_button(
                     label="⬇️ Download as DOCX",
                     data=docx_bytes,
-                    file_name="report.docx",
+                    file_name=slugify_filename(st.session_state.report_topic, "docx"),
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     use_container_width=True
                 )
@@ -300,8 +428,18 @@ def main():
             st.download_button(
                 label="⬇️ Download as Markdown",
                 data=st.session_state.final_report.encode('utf-8'),
-                file_name="report.md",
+                file_name=slugify_filename(st.session_state.report_topic, "md"),
                 mime="text/markdown",
+                use_container_width=True
+            )
+
+        with col4:
+            html_bytes = create_download_html(st.session_state.final_report, st.session_state.report_topic)
+            st.download_button(
+                label="⬇️ Download as HTML",
+                data=html_bytes,
+                file_name=slugify_filename(st.session_state.report_topic, "html"),
+                mime="text/html",
                 use_container_width=True
             )
 
