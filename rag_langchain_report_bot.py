@@ -243,6 +243,41 @@ def get_vector_store(doc_chunks):
         st.error(f"Failed to create vector store: {e}")
         return None
 
+def parse_toc_sections(toc_text):
+    """
+    Extracts clean section titles from an LLM-generated Table of Contents.
+    Supports numbered lists, markdown headings, and bullet points.
+    """
+    if not toc_text or not isinstance(toc_text, str):
+        return []
+    sections = []
+    seen = set()
+    for raw_line in toc_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Skip generic TOC header lines
+        if re.match(r'^(#*\s*)?(table of contents|outline|contents)\s*:?$', line, re.IGNORECASE):
+            continue
+        # Match numbered items (1., 1.1., I.), markdown headings (##, ###), or bullets (-, *)
+        is_structured = bool(
+            re.match(r'^(?:\d+(?:\.\d+)*[.)]|[IVXivx]+[.)]|#{1,4}\s+|[-*•]\s+)', line)
+        )
+        if not is_structured:
+            continue
+        cleaned = re.sub(r'^(?:#{1,4}\s+|[-*•]\s+)', '', line)
+        cleaned = re.sub(r'^\*{1,2}(.*?)\*{1,2}$', r'\1', cleaned).strip()
+        cleaned = re.sub(r'\*{1,2}', '', cleaned).strip()
+        if len(cleaned) > 2 and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            sections.append(cleaned)
+    if not sections:
+        sections = [
+            line.strip() for line in toc_text.splitlines()
+            if len(line.strip()) > 5
+        ]
+    return sections
+
 def create_rag_chain(vector_store, groq_api_key, prompt_template, model_name, temperature=0.3):
     llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
     prompt = PromptTemplate(template=prompt_template, input_variables=["context", "input"])
@@ -263,6 +298,12 @@ def main():
         st.session_state.report_generated = False
         st.session_state.final_report = ""
         st.session_state.report_topic = ""
+    if 'toc_sections_text' not in st.session_state:
+        st.session_state.toc_sections_text = ""
+        st.session_state.vector_store = None
+        st.session_state.is_rag_mode = False
+        st.session_state.pending_topic = ""
+        st.session_state.report_sections = []
 
     with st.sidebar:
         st.header("⚙️ Configuration")
@@ -292,72 +333,103 @@ def main():
         accept_multiple_files=True,
     )
 
-    if st.button("Generate Detailed Report"):
-        if not groq_api_key: st.error("A Groq API Key is required."); return
-        if not uploaded_files and not report_topic: st.error("Please upload PDFs or enter a topic."); return
-        
-        final_report = ""
-        current_topic = ""
+    tone_instruction = REPORT_TONES.get(report_tone, "")
+    instruction_parts = [tone_instruction]
+    if user_instructions:
+        instruction_parts.append(f'USER INSTRUCTIONS: "{user_instructions}"')
+    instruction_addition = " ".join(part for part in instruction_parts if part)
 
-        tone_instruction = REPORT_TONES.get(report_tone, "")
-        instruction_parts = [tone_instruction]
-        if user_instructions:
-            instruction_parts.append(f'USER INSTRUCTIONS: "{user_instructions}"')
-        instruction_addition = " ".join(part for part in instruction_parts if part)
+    if st.button("1️⃣ Generate Outline (TOC)"):
+        if not groq_api_key:
+            st.error("A Groq API Key is required.")
+            return
+        if not uploaded_files and not report_topic:
+            st.error("Please upload document(s) or enter a topic.")
+            return
 
         if uploaded_files:
-            with st.spinner("Processing documents and generating RAG report..."):
+            with st.spinner("Processing documents and generating outline..."):
                 doc_chunks = process_documents(uploaded_files, enable_ocr=enable_ocr)
                 if doc_chunks:
                     vector_store = get_vector_store(doc_chunks)
                     if vector_store:
-                        outline_prompt = f"""Based on the provided context, generate a detailed table of contents for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
+                        outline_prompt = f"""Based on the provided context, generate a clean numbered table of contents (one section per line, no extra commentary) for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
                         outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt, model_name, temperature)
                         toc = outline_chain.invoke({"input": "Generate a table of contents."})['answer']
-                        with st.expander("Generated Table of Contents", expanded=True): st.markdown(toc)
-                        section_titles = re.findall(r'^\s*[\d\w]+\..*$', toc, re.MULTILINE)
-                        if not section_titles: section_titles = [line.strip() for line in toc.split('\n') if line.strip() and len(line.strip()) > 5]
-                        full_report_list = []
-                        words_per_section = (page_count * 400) // len(section_titles) if section_titles else 500
-                        section_prompt = f"""As a research analyst, write a comprehensive section on: "{{input}}". Write about {words_per_section} words. Use the CONTEXT to elaborate. {instruction_addition} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
-                        section_chain = create_rag_chain(vector_store, groq_api_key, section_prompt, model_name, temperature)
-                        progress_bar = st.progress(0, text="Generating report sections...")
-                        for i, title in enumerate(section_titles):
-                            clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
-                            st.write(f"-> Generating: {clean_title}")
-                            response = section_chain.invoke({"input": clean_title})
-                            full_report_list.append(f"## {title}\n\n{response['answer']}")
-                            progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                        current_topic = report_topic.strip() if report_topic.strip() else "RAG-Generated Research Report"
-                        final_report = f"# {current_topic}\n\n" + "\n\n".join(full_report_list)
+                        sections = parse_toc_sections(toc)
+                        st.session_state.vector_store = vector_store
+                        st.session_state.is_rag_mode = True
+                        st.session_state.pending_topic = report_topic.strip() if report_topic.strip() else "RAG-Generated Research Report"
+                        st.session_state.toc_sections_text = "\n".join(sections)
+                        st.session_state.report_generated = False
         else:
-            with st.spinner(f"Generating a new report on '{report_topic}'..."):
+            with st.spinner(f"Generating outline for '{report_topic}'..."):
                 llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
-                outline_prompt = PromptTemplate.from_template(f"Generate a detailed table of contents for a report of about {page_count} pages on the topic: '{{topic}}'. {instruction_addition}")
-                outline_chain = outline_prompt | llm
-                toc = outline_chain.invoke({"topic": report_topic}).content
-                with st.expander("Generated Table of Contents", expanded=True): st.markdown(toc)
-                section_titles = re.findall(r'^\s*[\d\w]+\..*$', toc, re.MULTILINE)
-                if not section_titles: section_titles = [line.strip() for line in toc.split('\n') if line.strip() and len(line.strip()) > 5]
-                full_report_list = []
-                words_per_section = (page_count * 400) // len(section_titles) if section_titles else 500
-                section_prompt = PromptTemplate.from_template(f"As a research analyst, write a comprehensive section on: '{{section}}'. The main report topic is '{report_topic}'. Write about {words_per_section} words. {instruction_addition} DO NOT write a title.")
+                outline_prompt = PromptTemplate.from_template(
+                    f"Generate a clean numbered table of contents (one section per line, no extra commentary) for a report of about {page_count} pages on the topic: '{{topic}}'. {instruction_addition}"
+                )
+                toc = (outline_prompt | llm).invoke({"topic": report_topic}).content
+                sections = parse_toc_sections(toc)
+                st.session_state.vector_store = None
+                st.session_state.is_rag_mode = False
+                st.session_state.pending_topic = report_topic.strip()
+                st.session_state.toc_sections_text = "\n".join(sections)
+                st.session_state.report_generated = False
+
+    if st.session_state.toc_sections_text:
+        st.subheader("Step 2: Review & Edit Outline")
+        edited_toc = st.text_area(
+            "Edit, reorder, add, or remove sections (one section per line):",
+            value=st.session_state.toc_sections_text,
+            height=220,
+            key="toc_editor_area",
+        )
+        st.session_state.toc_sections_text = edited_toc
+
+        if st.button("2️⃣ Generate Detailed Report", type="primary"):
+            if not groq_api_key:
+                st.error("A Groq API Key is required.")
+                return
+            section_titles = [line.strip() for line in edited_toc.splitlines() if line.strip()]
+            if not section_titles:
+                st.error("Please include at least one section in the outline.")
+                return
+
+            words_per_section = (page_count * 400) // len(section_titles)
+            report_sections = []
+            progress_bar = st.progress(0, text="Generating report sections...")
+            current_topic = st.session_state.pending_topic or "AI Research Report"
+
+            if st.session_state.is_rag_mode and st.session_state.vector_store is not None:
+                section_prompt = f"""As a research analyst, write a comprehensive section on: "{{input}}". Write about {words_per_section} words. Use the CONTEXT to elaborate. {instruction_addition} DO NOT write a title. CONTEXT: {{context}} QUERY: {{input}}"""
+                section_chain = create_rag_chain(st.session_state.vector_store, groq_api_key, section_prompt, model_name, temperature)
+                for i, title in enumerate(section_titles):
+                    clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
+                    st.write(f"-> Generating: {clean_title}")
+                    response = section_chain.invoke({"input": clean_title})
+                    report_sections.append({"title": title, "content": response['answer']})
+                    progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
+                final_report = f"# {current_topic}\n\n" + "\n\n".join(f"## {s['title']}\n\n{s['content']}" for s in report_sections)
+            else:
+                llm = ChatGroq(groq_api_key=groq_api_key, model_name=model_name, temperature=temperature)
+                section_prompt = PromptTemplate.from_template(
+                    f"As a research analyst, write a comprehensive section on: '{{section}}'. The main report topic is '{current_topic}'. Write about {words_per_section} words. {instruction_addition} DO NOT write a title."
+                )
                 section_chain = section_prompt | llm
-                progress_bar = st.progress(0, text="Generating report sections...")
                 for i, title in enumerate(section_titles):
                     clean_title = re.sub(r'^\s*[\d\w]+\.\s*', '', title).strip()
                     st.write(f"-> Generating: {clean_title}")
                     response = section_chain.invoke({"section": clean_title})
-                    full_report_list.append(f"## {title}\n\n{response.content}")
+                    report_sections.append({"title": title, "content": response.content})
                     progress_bar.progress((i + 1) / len(section_titles), text=f"Generated: {clean_title}")
-                final_report = f"# Your In-Depth Research Report: {report_topic}\n\n" + "\n\n".join(full_report_list)
-                current_topic = report_topic
-        
-        if final_report:
-            st.session_state.final_report = final_report
-            st.session_state.report_topic = current_topic
-            st.session_state.report_generated = True
-            st.rerun()
+                final_report = f"# Your In-Depth Research Report: {current_topic}\n\n" + "\n\n".join(f"## {s['title']}\n\n{s['content']}" for s in report_sections)
+
+            if final_report:
+                st.session_state.report_sections = report_sections
+                st.session_state.final_report = final_report
+                st.session_state.report_topic = current_topic
+                st.session_state.report_generated = True
+                st.rerun()
 
     if st.session_state.report_generated:
         st.subheader("🎉 Your Detailed Research Report is Ready!")
