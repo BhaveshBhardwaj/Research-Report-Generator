@@ -19,6 +19,11 @@ import unicodedata
 import docx
 from dotenv import load_dotenv
 
+try:
+    from langchain_core.documents import Document
+except ImportError:
+    from langchain.schema import Document
+
 load_dotenv()
 
 AVAILABLE_MODELS = [
@@ -153,41 +158,87 @@ def create_download_docx(report_content, topic="AI Research Report"):
     buffer.seek(0)
     return buffer.getvalue()
 
-def process_pdf(pdf_files):
-    if not pdf_files: return []
-    full_text = ""
-    st.write("Extracting text and performing OCR on images...")
-    progress_bar = st.progress(0)
-    for i, pdf_file in enumerate(pdf_files):
-        try:
-            doc = fitz.open(stream=pdf_file.read(), filetype="pdf")
-            for page_num in range(len(doc)):
-                page = doc.load_page(page_num)
-                full_text += page.get_text()
-                image_list = page.get_images(full=True)
-                for img_index, img in enumerate(image_list):
-                    xref = img[0]
-                    base_image = doc.extract_image(xref)
-                    image_bytes = base_image["image"]
-                    try:
-                        image = Image.open(io.BytesIO(image_bytes))
-                        ocr_text = pytesseract.image_to_string(image)
-                        if ocr_text.strip():
-                            full_text += f"\n[OCR Text from Image on page {page_num + 1}]:\n{ocr_text}\n"
-                    except Exception:
-                        pass
-            doc.close()
-        except Exception as e:
-            st.error(f"Error processing {pdf_file.name}: {e}")
-        progress_bar.progress((i + 1) / len(pdf_files))
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
-    return text_splitter.split_text(text=full_text)
+def is_tesseract_available():
+    """Returns True if the Tesseract OCR binary is accessible."""
+    try:
+        pytesseract.get_tesseract_version()
+        return True
+    except Exception:
+        return False
 
-def get_vector_store(text_chunks):
-    if not text_chunks: return None
+def process_documents(uploaded_files, enable_ocr=True):
+    """
+    Extracts text from PDF, DOCX, TXT, and MD files into chunked LangChain Documents
+    preserving source filename and page number metadata.
+    """
+    if not uploaded_files:
+        return []
+
+    ocr_active = enable_ocr and is_tesseract_available()
+    if enable_ocr and not ocr_active:
+        st.warning("Tesseract OCR binary not found on PATH. Continuing with native text extraction only.")
+
+    raw_docs = []
+    status_label = "Extracting text and performing OCR on images..." if ocr_active else "Extracting text from documents..."
+    st.write(status_label)
+    progress_bar = st.progress(0)
+
+    for i, uploaded_file in enumerate(uploaded_files):
+        filename = uploaded_file.name
+        ext = os.path.splitext(filename)[1].lower()
+        try:
+            file_bytes = uploaded_file.read()
+            if ext == ".pdf":
+                doc = fitz.open(stream=file_bytes, filetype="pdf")
+                for page_num in range(len(doc)):
+                    page = doc.load_page(page_num)
+                    page_text = page.get_text() or ""
+                    if ocr_active:
+                        for img in page.get_images(full=True):
+                            xref = img[0]
+                            base_image = doc.extract_image(xref)
+                            try:
+                                image = Image.open(io.BytesIO(base_image["image"]))
+                                ocr_text = pytesseract.image_to_string(image)
+                                if ocr_text.strip():
+                                    page_text += f"\n[OCR Text from Image on page {page_num + 1}]:\n{ocr_text}\n"
+                            except Exception:
+                                pass
+                    if page_text.strip():
+                        raw_docs.append(Document(page_content=page_text, metadata={"source": filename, "page": page_num + 1}))
+                doc.close()
+            elif ext == ".docx":
+                word_doc = docx.Document(io.BytesIO(file_bytes))
+                paragraphs = [p.text for p in word_doc.paragraphs if p.text.strip()]
+                for table in word_doc.tables:
+                    for row in table.rows:
+                        row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                        if row_text:
+                            paragraphs.append(row_text)
+                full_text = "\n".join(paragraphs)
+                if full_text.strip():
+                    raw_docs.append(Document(page_content=full_text, metadata={"source": filename, "page": 1}))
+            elif ext in (".txt", ".md"):
+                text_content = file_bytes.decode("utf-8", errors="replace")
+                if text_content.strip():
+                    raw_docs.append(Document(page_content=text_content, metadata={"source": filename, "page": 1}))
+            else:
+                st.warning(f"Unsupported file type skipped: {filename}")
+        except Exception as e:
+            st.error(f"Error processing {filename}: {e}")
+        progress_bar.progress((i + 1) / len(uploaded_files))
+
+    if not raw_docs:
+        return []
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200, length_function=len)
+    return text_splitter.split_documents(raw_docs)
+
+def get_vector_store(doc_chunks):
+    if not doc_chunks:
+        return None
     try:
         embeddings = HuggingFaceEmbeddings(model_name="sentence-transformers/all-MiniLM-L6-v2")
-        return FAISS.from_texts(text_chunks, embedding=embeddings)
+        return FAISS.from_documents(doc_chunks, embedding=embeddings)
     except Exception as e:
         st.error(f"Failed to create vector store: {e}")
         return None
@@ -230,11 +281,16 @@ def main():
         temperature = st.slider("Creativity (Temperature):", min_value=0.0, max_value=1.0, value=0.3, step=0.05)
         report_tone = st.selectbox("Report Tone / Style:", list(REPORT_TONES.keys()), index=0)
         page_count = st.number_input("Desired Number of Pages:", min_value=1, max_value=200, value=10, step=1)
+        enable_ocr = st.checkbox("Enable OCR for PDF images", value=True, help="Extract text from embedded images in PDFs using Tesseract.")
         user_instructions = st.text_area("Optional Instructions:", height=150, placeholder="e.g., 'Focus on financial analysis.'")
 
     st.subheader("Step 1: Provide Content Source")
     report_topic = st.text_input("Report Topic / Title (optional when uploading files)", placeholder="e.g., 'The Future of Renewable Energy'")
-    uploaded_files = st.file_uploader("OR Upload PDF Document(s) with OCR (Optional)", type="pdf", accept_multiple_files=True)
+    uploaded_files = st.file_uploader(
+        "OR Upload Document(s) — PDF, DOCX, TXT, MD (Optional)",
+        type=["pdf", "docx", "txt", "md"],
+        accept_multiple_files=True,
+    )
 
     if st.button("Generate Detailed Report"):
         if not groq_api_key: st.error("A Groq API Key is required."); return
@@ -250,10 +306,10 @@ def main():
         instruction_addition = " ".join(part for part in instruction_parts if part)
 
         if uploaded_files:
-            with st.spinner("Processing documents with OCR and generating RAG report..."):
-                text_chunks = process_pdf(uploaded_files)
-                if text_chunks:
-                    vector_store = get_vector_store(text_chunks)
+            with st.spinner("Processing documents and generating RAG report..."):
+                doc_chunks = process_documents(uploaded_files, enable_ocr=enable_ocr)
+                if doc_chunks:
+                    vector_store = get_vector_store(doc_chunks)
                     if vector_store:
                         outline_prompt = f"""Based on the provided context, generate a detailed table of contents for a research report of about {page_count} pages. {instruction_addition} CONTEXT: {{context}} QUERY: {{input}}"""
                         outline_chain = create_rag_chain(vector_store, groq_api_key, outline_prompt, model_name, temperature)
